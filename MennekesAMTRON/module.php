@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/../libs/VerbindungKette.php';
+require_once __DIR__ . '/../libs/Darstellung.php';
 
 /**
  * Mennekes AMTRON Professional (Ladecontroller ECU) ueber das ModBus Gateway
@@ -22,19 +23,17 @@ require_once __DIR__ . '/../libs/VerbindungKette.php';
  * 2. Es nimmt genau EINE Modbus-TCP-Verbindung an. Jede neue wirft die
  *    vorige hinaus. Neben dieser Instanz darf kein anderer Leser laufen.
  * 3. 32-Bit-Werte: hohes Wort zuerst, 0xFFFFFFFF heisst "kein Messwert".
+ *    Vereinzelt kommt auch 0xFFFFFFFE (siehe u32()).
  * 4. Stroeme stehen in Milliampere.
  */
-class MennekesAMTRON extends IPSModule
+class MennekesAMTRON extends IPSModuleStrict
 {
     use \SymconMennekesAmtron\VerbindungKette;
+    use \SymconMennekesAmtron\Darstellung;
 
     private const VERBINDUNG = ['Port' => 502, 'GatewayMode' => 0, 'LoggerSerial' => false];
+    private const GATEWAY = '{A5F663AB-C400-4FE5-B207-4D67CC030564}';
     private const MODBUS_TX = '{E310B701-4AE7-458E-B618-EC13A1A6F6A8}';
-
-    // Darstellungen von IP-Symcon (/usr/share/symcon/presentations/)
-    private const P_WERT = '{3319437D-7CDE-699D-750A-3C6A3841FA75}';
-    private const P_ZEIT = '{497C4845-27FA-6E4F-AE37-5D951D3BDBF9}';
-    private const P_DAUER = '{08A6AF76-394E-D354-48D5-BFC690488E4E}';
 
     /** Einzeln gegen das Geraet geprueft (Eigenheit 1). */
     private const BLOECKE = [
@@ -49,7 +48,7 @@ class MennekesAMTRON extends IPSModule
     /** So lange (s) ohne Leistung, dann ist ein Ladevorgang beendet. */
     private const KARENZ = 900;
 
-    public function Create()
+    public function Create(): void
     {
         parent::Create();
 
@@ -58,30 +57,34 @@ class MennekesAMTRON extends IPSModule
         $this->RegisterAttributeString('Session', '');
         $this->RegisterTimer('Update', 0, 'AMTRON_Update($_IPS[\'TARGET\']);');
         $this->registriereVerbindung();
-
-        $this->RequireParent('{A5F663AB-C400-4FE5-B207-4D67CC030564}');
     }
 
-    public function ApplyChanges()
+    public function ApplyChanges(): void
     {
         parent::ApplyChanges();
 
         $this->registerVariables();
-        if ($this->ReadPropertyBoolean('AllowWrite')) {
-            $this->EnableAction('I_HEMS');
-        } else {
-            $this->DisableAction('I_HEMS');
-        }
+        $this->MaintainAction('I_HEMS', $this->ReadPropertyBoolean('AllowWrite'));
         $this->SetTimerInterval('Update', max(5, $this->ReadPropertyInteger('Interval')) * 1000);
         $this->wendeVerbindungAn();
     }
 
-    public function GetConfigurationForm()
+    public function GetConfigurationForm(): string
     {
         return $this->formularMitVerbindung(__DIR__ . '/form.json');
     }
 
-    public function RequestAction($Ident, $Value)
+    /**
+     * Die Konsole legt beim Anlegen ein eigenes ModBus Gateway an (frueher
+     * RequireParent). Ein Gateway je Geraet, weil das Geraet seine Unit-ID
+     * dort selbst eintraegt (libs/VerbindungKette.php).
+     */
+    public function GetCompatibleParents(): string
+    {
+        return (string) json_encode(['type' => 'require', 'moduleIDs' => [self::GATEWAY]]);
+    }
+
+    public function RequestAction(string $Ident, mixed $Value): void
     {
         switch ($Ident) {
             case 'I_HEMS':
@@ -175,8 +178,8 @@ class MennekesAMTRON extends IPSModule
             $this->weckeSocket();
             return null;
         }
-        // Schreibdaten sind rohe Bytes; damit json_encode sie annimmt, werden
-        // sie als Latin-1 nach UTF-8 gewandelt (so erwartet es das Gateway).
+        // Schreibdaten gehen HEX-kodiert ans Gateway (IPSModuleStrict), die
+        // Antwort kommt als rohe Bytes zurueck.
         $fehler = '';
         set_error_handler(static function (int $nr, string $text) use (&$fehler): bool {
             $fehler = $text;
@@ -188,7 +191,7 @@ class MennekesAMTRON extends IPSModule
                 'Function' => $funktion,
                 'Address'  => $adresse,
                 'Quantity' => $anzahl,
-                'Data'     => mb_convert_encoding($daten, 'UTF-8', 'ISO-8859-1'),
+                'Data'     => bin2hex($daten),
             ]));
         } catch (Throwable $e) {
             $fehler = $e->getMessage();
@@ -233,10 +236,13 @@ class MennekesAMTRON extends IPSModule
         if ($eGesamt !== null && $eGesamt > 0) {
             $this->SetValue('E_GESAMT', $eGesamt / 1000.0);
         }
-        $this->setIf('P_GESAMT', self::u32($r, 220));
-        $this->setIf('U_L1', self::u32($r, 222));
-        $this->setIf('U_L2', self::u32($r, 224));
-        $this->setIf('U_L3', self::u32($r, 226));
+        // Das Geraet liefert ganze W und V, die Variablen sind Fliesskommazahlen.
+        foreach ([['P_GESAMT', 220], ['U_L1', 222], ['U_L2', 224], ['U_L3', 226]] as [$ident, $a]) {
+            $wert = self::u32($r, $a);
+            if ($wert !== null) {
+                $this->SetValue($ident, (float) $wert);
+            }
+        }
         $summe = 0.0;
         $gemessen = false;
         foreach ([['I_L1', 212], ['I_L2', 214], ['I_L3', 216]] as [$ident, $a]) {
@@ -352,13 +358,13 @@ class MennekesAMTRON extends IPSModule
                 if ($zaehler !== null) {
                     $this->SetValue('LETZT_E', round($zaehler - $st['zstart'], 3));
                 }
-                $this->SetValue('P_MAX', $st['pmax']);
+                $this->SetValue('P_MAX', (float) $st['pmax']);   // aus JSON kommt 11040.0 als Ganzzahl zurueck
                 $this->SetValue('L_BEGINN', $st['beginn']);
                 $this->SetValue('LETZT_ST', $jetzt - $st['leer']);
                 $st['aktiv'] = false;
             }
         }
-        $this->WriteAttributeString('Session', json_encode($st));
+        $this->WriteAttributeString('Session', (string) json_encode($st));
 
         $this->SetValue('LAEDT', $laedt);
         $this->SetValue('LZ_AKTUELL', $st['aktiv'] ? $st['sek'] : 0);
@@ -370,194 +376,122 @@ class MennekesAMTRON extends IPSModule
     private function registerVariables(): void
     {
         $pos = 0;
-        $v = function (string $ident, string $name, int $typ, array $praes = []) use (&$pos): void {
+        $v = function (string $ident, string $name, int $typ, array $darstellung) use (&$pos): void {
             $pos += 10;
-            $this->registerVariable($ident, $name, $typ, $praes, $pos);
+            $this->registriereVariable($ident, $name, $typ, $darstellung, $pos);
         };
+        $bool = VARIABLETYPE_BOOLEAN;
+        $int = VARIABLETYPE_INTEGER;
+        $float = VARIABLETYPE_FLOAT;
+        $text = VARIABLETYPE_STRING;
+
+        // Vorlagen von IP-Symcon. Die Leistung zeigt die Vorlage ab 1000 W in kW.
+        $leistung = static fn (): array => self::pVorlage(
+            VARIABLE_TEMPLATE_VALUE_PRESENTATION_POWER, ['MIN' => 0, 'MAX' => 14490]);
+        $spannung = static fn (): array => self::pVorlage(
+            VARIABLE_TEMPLATE_VALUE_PRESENTATION_VOLTAGE, ['MIN' => 0, 'MAX' => 280]);
+        $strom = static fn (int $digits, string $icon = 'bolt', float $max = 32.0): array => self::pVorlage(
+            VARIABLE_TEMPLATE_VALUE_PRESENTATION_CURRENT, ['ICON' => $icon, 'DIGITS' => $digits, 'MIN' => 0, 'MAX' => $max]);
+        // Stunden und Minuten (Format 3): Ladezeiten brauchen Stunden, 9750 s
+        // erschienen in Minuten und Sekunden als "162:30".
+        $stunden = self::pDauer(3);
 
         // Status
-        $v('VERBINDUNG', 'Verbindung', 0, self::pBool('getrennt', 'verbunden', 'Network'));
-        $v('STAND', 'Letzte Aktualisierung', 1, self::pZeit());
-        $v('FZ', 'Fahrzeugstatus', 1, self::pAufz([0 => 'unbekannt', 1 => 'A - kein Fahrzeug', 2 => 'B - verbunden, lädt nicht',
-            3 => 'C - lädt', 4 => 'D - lädt mit Belüftung', 5 => 'E - Fehler'], 'Car'));
-        $v('OCPP', 'Ladepunkt-Status', 1, self::pAufz([0 => 'Verfügbar', 1 => 'Belegt', 2 => 'Reserviert', 3 => 'Nicht verfügbar',
+        $v('VERBINDUNG', 'Verbindung', $bool, self::pBool('getrennt', 'verbunden', 'network-wired'));
+        $v('STAND', 'Letzte Aktualisierung', $int, self::pZeit());
+        $v('FZ', 'Fahrzeugstatus', $int, self::pAufz([0 => 'unbekannt', 1 => 'A - kein Fahrzeug', 2 => 'B - verbunden, lädt nicht',
+            3 => 'C - lädt', 4 => 'D - lädt mit Belüftung', 5 => 'E - Fehler'], 'car-side'));
+        $v('OCPP', 'Ladepunkt-Status', $int, self::pAufz([0 => 'Verfügbar', 1 => 'Belegt', 2 => 'Reserviert', 3 => 'Nicht verfügbar',
             4 => 'Störung', 5 => 'Vorbereitung', 6 => 'Lädt', 7 => 'Unterbrochen (Ladepunkt)',
-            8 => 'Unterbrochen (Fahrzeug)', 9 => 'Beendet'], 'Information'));
-        $v('VERRIEGELT', 'Stecker verriegelt', 0, self::pBool('offen', 'verriegelt', 'Lock'));
-        $v('FREIGABE', 'Ladepunkt verfügbar', 1, self::pAufz([0 => 'verfügbar', 1 => 'nicht verfügbar'], 'Ok'));
-        $v('STOERUNG', 'Störung', 0, self::pBool('keine', 'Störung', 'Warning'));
-        $v('FEHLER', 'Fehlermeldungen', 3, ['ICON' => 'Alert']);
+            8 => 'Unterbrochen (Fahrzeug)', 9 => 'Beendet'], 'charging-station'));
+        $v('VERRIEGELT', 'Stecker verriegelt', $bool, self::pBool('offen', 'verriegelt', 'lock'));
+        $v('FREIGABE', 'Ladepunkt verfügbar', $int, self::pAufz([0 => 'verfügbar', 1 => 'nicht verfügbar'], 'circle-check'));
+        $v('STOERUNG', 'Störung', $bool, self::pVorlage(VARIABLE_TEMPLATE_VALUE_PRESENTATION_FAULT));
+        $v('FEHLER', 'Fehlermeldungen', $text, self::pText('triangle-exclamation', true));
 
-        // Messwerte
-        $v('E_GESAMT', 'Energie gesamt', 2, self::pWert(' kWh', 2, 'Gauge'));
-        $v('P_GESAMT', 'Leistung gesamt', 2, self::pWert(' W', 1, 'Lightning', 0, 14490));
+        // Messwerte. Zaehler mit eigener Darstellung: Die Vorlage "Energie"
+        // rechnet in Wh, die Werte hier stehen in kWh.
+        $v('E_GESAMT', 'Energie gesamt', $float, self::pWert(' kWh', 2, 'meter-bolt'));
+        $v('P_GESAMT', 'Leistung gesamt', $float, $leistung());
         for ($n = 1; $n <= 3; $n++) {
-            $v("U_L$n", "Spannung L$n", 2, self::pWert(' V', 1, 'Power', 0, 280));
+            $v("U_L$n", "Spannung L$n", $float, $spannung());
         }
         for ($n = 1; $n <= 3; $n++) {
-            $v("I_L$n", "Strom L$n", 2, self::pWert(' A', 2, 'Electricity', 0, 32));
+            $v("I_L$n", "Strom L$n", $float, $strom(2));
         }
-        $v('I_SUMME', 'Ladestrom gesamt', 2, self::pWert(' A', 2, 'Electricity', 0, 96));
+        $v('I_SUMME', 'Ladestrom gesamt', $float, $strom(2, 'bolt', 96));
 
         // Ladevorgang
-        $v('S_ENERGIE', 'Sitzungsenergie (Gerät)', 2, self::pWert(' kWh', 2, 'Battery'));
-        $v('S_DAUER', 'Steckdauer (Gerät)', 1, self::pDauer(3));
-        $v('LAEDT', 'Lädt gerade', 0, self::pBool('nein', 'ja', 'Lightning'));
-        $v('LZ_AKTUELL', 'Ladezeit laufender Vorgang', 1, self::pDauer(3));
-        $v('LE_AKTUELL', 'Geladene Energie laufend', 2, self::pWert(' kWh', 2, 'Battery'));
-        $v('L_BEGINN', 'Letzter Ladevorgang Beginn', 1, self::pZeit());
-        $v('P_MAX', 'Höchste Leistung letzter Vorgang', 2, self::pWert(' W', 1, 'Lightning', 0, 14490));
-        $v('LETZT_E', 'Letztes Ladevolumen', 2, self::pWert(' kWh', 2, 'Battery'));
-        $v('LETZT_D', 'Letzte Ladezeit', 1, self::pDauer(3));
-        $v('LETZT_ST', 'Letzter Ladevorgang Ende', 1, self::pZeit());
-        $v('S_START', 'Ladebeginn', 3, ['ICON' => 'Clock']);
-        $v('S_ENDE', 'Ladeende', 3, ['ICON' => 'Clock']);
-        $v('S_ABFAHRT', 'Geplante Abfahrt', 3, ['ICON' => 'Clock']);
-        $v('S_BEDARF', 'Energiebedarf Fahrzeug', 2, self::pWert(' kWh', 2, 'Battery'));
-        $v('SMART', 'Smart-Fahrzeug erkannt', 0, self::pBool('nein', 'ja', 'Car'));
-        $v('EVCCID', 'Fahrzeugkennung (EVCCID)', 3, ['ICON' => 'Car']);
-        $v('IDTAG', 'Ladekarte (IdTag)', 3, ['ICON' => 'Notebook']);
+        $v('S_ENERGIE', 'Sitzungsenergie (Gerät)', $float, self::pWert(' kWh', 2, 'battery-bolt'));
+        $v('S_DAUER', 'Steckdauer (Gerät)', $int, $stunden);
+        $v('LAEDT', 'Lädt gerade', $bool, self::pBool('nein', 'ja', 'plug-circle-bolt'));
+        $v('LZ_AKTUELL', 'Ladezeit laufender Vorgang', $int, $stunden);
+        $v('LE_AKTUELL', 'Geladene Energie laufend', $float, self::pWert(' kWh', 2, 'battery-bolt'));
+        $v('L_BEGINN', 'Letzter Ladevorgang Beginn', $int, self::pZeit());
+        $v('P_MAX', 'Höchste Leistung letzter Vorgang', $float, $leistung());
+        $v('LETZT_E', 'Letztes Ladevolumen', $float, self::pWert(' kWh', 2, 'battery-full'));
+        $v('LETZT_D', 'Letzte Ladezeit', $int, $stunden);
+        $v('LETZT_ST', 'Letzter Ladevorgang Ende', $int, self::pZeit());
+        $v('S_START', 'Ladebeginn', $text, self::pText('clock'));
+        $v('S_ENDE', 'Ladeende', $text, self::pText('clock'));
+        $v('S_ABFAHRT', 'Geplante Abfahrt', $text, self::pText('calendar-clock'));
+        $v('S_BEDARF', 'Energiebedarf Fahrzeug', $float, self::pWert(' kWh', 2, 'battery-low'));
+        $v('SMART', 'Smart-Fahrzeug erkannt', $bool, self::pBool('nein', 'ja', 'car-circle-bolt'));
+        $v('EVCCID', 'Fahrzeugkennung (EVCCID)', $text, self::pText('barcode'));
+        $v('IDTAG', 'Ladekarte (IdTag)', $text, self::pText('id-card'));
 
         // Stromgrenzen
-        $v('I_SIGNAL', 'Signalisierter Strom', 2, self::pWert(' A', 1, 'Speedo', 0, 32));
-        $v('I_MAX_EV', 'Maximalstrom Fahrzeug', 2, self::pWert(' A', 1, 'Car', 0, 32));
-        $v('I_MIN', 'Mindeststrom', 2, self::pWert(' A', 1, 'Speedo', 0, 32));
-        $v('I_HEMS', 'HEMS-Stromgrenze', 2, self::pWert(' A', 1, 'Gauge', 0, 32));
-        $v('I_SAFE', 'Sicherheitsstrom bei Ausfall', 2, self::pWert(' A', 1, 'Lock', 0, 32));
-        $v('I_OP', 'Betreiber-Stromgrenze', 2, self::pWert(' A', 1, 'Gauge', 0, 32));
-        $v('COMM_TO', 'Kommunikations-Zeitlimit', 1, self::pDauer());
+        $v('I_SIGNAL', 'Signalisierter Strom', $float, $strom(1, 'gauge'));
+        $v('I_MAX_EV', 'Maximalstrom Fahrzeug', $float, $strom(1, 'car-side'));
+        $v('I_MIN', 'Mindeststrom', $float, $strom(1, 'gauge-min'));
+        $v('I_HEMS', 'HEMS-Stromgrenze', $float, $strom(1, 'bullseye-arrow'));
+        $v('I_SAFE', 'Sicherheitsstrom bei Ausfall', $float, $strom(1, 'shield-halved'));
+        $v('I_OP', 'Betreiber-Stromgrenze', $float, $strom(1, 'gauge-max'));
+        $v('COMM_TO', 'Kommunikations-Zeitlimit', $int, self::pDauer());
 
         // Lastmanagement
-        $v('DLM_MODUS', 'Betriebsart Lastmanagement', 1, self::pAufz([0 => 'aus', 1 => 'Master mit internem Slave', 2 => 'Master allein',
-            3 => 'Slave (Master-Suche)', 4 => 'Slave (feste IP)'], 'Network'));
-        $v('DLM_SLAVES', 'Verbundene Slaves', 1, self::pWert('', 0, 'Network', 0, 16));
+        $v('DLM_MODUS', 'Betriebsart Lastmanagement', $int, self::pAufz([0 => 'aus', 1 => 'Master mit internem Slave', 2 => 'Master allein',
+            3 => 'Slave (Master-Suche)', 4 => 'Slave (feste IP)'], 'sitemap'));
+        $v('DLM_SLAVES', 'Verbundene Slaves', $int, self::pWert('', 0, 'network-wired', 0, 16));
         for ($n = 1; $n <= 3; $n++) {
-            $v("DLM_V_L$n", "Verfügbar L$n", 2, self::pWert(' A', 1, 'Gauge', 0, 32));
+            $v("DLM_V_L$n", "Verfügbar L$n", $float, $strom(1, 'gauge'));
         }
         for ($n = 1; $n <= 3; $n++) {
-            $v("DLM_A_L$n", "Zugeteilt L$n", 2, self::pWert(' A', 1, 'Electricity', 0, 32));
+            $v("DLM_A_L$n", "Zugeteilt L$n", $float, $strom(1));
         }
 
         // Geraet
-        $v('MODELL', 'Modellkennung', 3, ['ICON' => 'Information']);
-        $v('FIRMWARE', 'Firmware', 3, ['ICON' => 'Information']);
-        $v('PROTOKOLL', 'Modbus-Protokollversion', 3, ['ICON' => 'Information']);
+        $v('MODELL', 'Modellkennung', $text, self::pText('circle-info'));
+        $v('FIRMWARE', 'Firmware', $text, self::pText('microchip'));
+        $v('PROTOKOLL', 'Modbus-Protokollversion', $text, self::pText('circle-info'));
     }
 
-    private function registerVariable(string $ident, string $name, int $typ, array $praes, int $pos): void
-    {
-        $icon = $praes['ICON'] ?? '';
-        $darstellung = isset($praes['PRESENTATION']) ? self::fuerTyp($praes, $typ) : '';
-        switch ($typ) {
-            case 0:
-                $this->RegisterVariableBoolean($ident, $name, $darstellung, $pos);
-                break;
-            case 1:
-                $this->RegisterVariableInteger($ident, $name, $darstellung, $pos);
-                break;
-            case 2:
-                $this->RegisterVariableFloat($ident, $name, $darstellung, $pos);
-                break;
-            default:
-                $this->RegisterVariableString($ident, $name, $darstellung, $pos);
-        }
-        $id = $this->GetIDForIdent($ident);
-        if ($icon !== '' && IPS_GetObject($id)['ObjectIcon'] !== $icon) {
-            IPS_SetIcon($id, $icon);
-        }
-    }
-
-    /**
-     * Darstellung so zuschneiden, dass IP-Symcon 9.1 sie annimmt. Seit 9.1
-     * ist ein unbekannter Parameter oder ein falscher Typ ein Fehler, und
-     * die ganze Instanz wird beim Start nicht mehr angelegt:
-     * - ICON kennt nur die Darstellung "Wert". Bei Datum/Zeit und Dauer
-     *   steht das Icon nur am Objekt (IPS_SetIcon).
-     * - MIN und MAX muessen den Typ der Variable haben, bei Ganzzahlen
-     *   also int statt float.
-     */
-    private static function fuerTyp(array $praes, int $typ): array
-    {
-        if ($praes['PRESENTATION'] !== self::P_WERT) {
-            unset($praes['ICON']);
-        }
-        foreach (['MIN', 'MAX'] as $grenze) {
-            if (isset($praes[$grenze])) {
-                $praes[$grenze] = $typ === 1 ? (int) round($praes[$grenze]) : (float) $praes[$grenze];
-            }
-        }
-        return $praes;
-    }
-
-    private function setIf(string $ident, $wert): void
+    private function setIf(string $ident, mixed $wert): void
     {
         if ($wert !== null) {
             $this->SetValue($ident, $wert);
         }
     }
 
-    private static function pWert(string $suffix, int $digits, string $icon, float $min = 0.0, float $max = 0.0): array
-    {
-        return ['PRESENTATION' => self::P_WERT, 'SUFFIX' => $suffix, 'DIGITS' => $digits,
-                'ICON' => $icon, 'MIN' => $min, 'MAX' => $max];
-    }
-
-    /**
-     * Feste Texte fuer Ganzzahlen. Nicht die Darstellung "Aufzaehlung": Die
-     * verlangt eine Aktion an der Variable, und ohne Aktion zeigt die
-     * Kachel-Visualisierung nur die rohe Zahl. Die Darstellung "Wert" kennt
-     * fuer Ganzzahlen Intervalle mit festem Text.
-     */
-    private static function pAufz(array $optionen, string $icon): array
-    {
-        $iv = [];
-        foreach ($optionen as $wert => $text) {
-            $iv[] = ['IntervalMinValue' => $wert, 'IntervalMaxValue' => $wert, 'ConstantActive' => true, 'ConstantValue' => $text,
-                     'ConversionFactor' => 1, 'PrefixActive' => false, 'PrefixValue' => '', 'IconActive' => false, 'IconValue' => '',
-                     'ColorActive' => false, 'ColorValue' => -1, 'ContentColorActive' => false, 'ContentColorValue' => -1,
-                     'SuffixActive' => false, 'SuffixValue' => '', 'DigitsActive' => false, 'DigitsValue' => 0];
-        }
-        return ['PRESENTATION' => self::P_WERT, 'ICON' => $icon, 'DIGITS' => 0, 'INTERVALS_ACTIVE' => true, 'INTERVALS' => json_encode($iv)];
-    }
-
-    /**
-     * Feste Texte fuer Ja/Nein-Werte, aus demselben Grund wie pAufz. Ohne
-     * Aktion zeigte die Kachel-Visualisierung sonst ein rotes "Aus".
-     */
-    private static function pBool(string $aus, string $an, string $icon): array
-    {
-        $o = [];
-        foreach ([[false, $aus], [true, $an]] as [$wert, $text]) {
-            $o[] = ['Value' => $wert, 'Caption' => $text, 'IconActive' => false, 'IconValue' => '',
-                    'ColorActive' => false, 'ColorValue' => -1, 'ContentColorActive' => false, 'ContentColorValue' => -1];
-        }
-        return ['PRESENTATION' => self::P_WERT, 'ICON' => $icon, 'OPTIONS' => json_encode($o)];
-    }
-
-    private static function pZeit(string $icon = 'Clock'): array
-    {
-        return ['PRESENTATION' => self::P_ZEIT, 'DATE' => 2, 'TIME' => 1, 'MONTH_TEXT' => false, 'ICON' => $icon];
-    }
-
-    /**
-     * Format 1 = Minuten und Sekunden, 3 = Stunden und Minuten. Ladezeiten
-     * brauchen Stunden: 9750 s erschienen mit Format 1 als "162:30".
-     */
-    private static function pDauer(int $format = 1, string $icon = 'Clock'): array
-    {
-        return ['PRESENTATION' => self::P_DAUER, 'FORMAT' => $format, 'MILLISECONDS' => false, 'ICON' => $icon];
-    }
-
     // ===================== Umrechnungen =====================
 
-    /** 32-Bit-Wert, hohes Wort zuerst; 0xFFFFFFFF heisst "kein Messwert". */
+    /**
+     * 32-Bit-Wert, hohes Wort zuerst; 0xFFFFFFFF heisst "kein Messwert".
+     *
+     * Alles ab 0x7FFFFFFF gilt ebenfalls als "kein Messwert": Am 24.12.2026
+     * stand einmal 0xFFFFFFFE im Leistungsregister (Firmware 5.33.11; als
+     * Vorzeichenzahl waeren das -2 W). Das Modul sah darin 4,3 GW, begann
+     * einen Ladevorgang und ueberschrieb die Angaben zum letzten echten.
+     * Kein hier gelesenes Register kommt auch nur in die Naehe eines so
+     * grossen Werts (Wh, W, V, mA, s, BCD-Zeiten).
+     */
     private static function u32(array $r, int $a): ?int
     {
         if (!isset($r[$a], $r[$a + 1])) {
             return null;
         }
         $w = ($r[$a] << 16) | $r[$a + 1];
-        return $w === 0xFFFFFFFF ? null : $w;
+        return $w >= 0x7FFFFFFF ? null : $w;
     }
 
     /** Registerfolge als ASCII-Text. */

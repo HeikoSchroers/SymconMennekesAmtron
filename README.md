@@ -5,7 +5,7 @@ ECU). Es liest die Wallbox über das ModBus Gateway von IP-Symcon aus.
 
 ## Voraussetzungen
 
-- IP-Symcon ab 8.0, getestet mit 9.0
+- IP-Symcon ab 9.1 (bis Modulversion 1.1: ab 8.0)
 - AMTRON im lokalen Netz, Modbus TCP an Port 502 eingeschaltet
 - getestet mit Modell `CC612_2S0R_CC`, Firmware 5.22.5, Modbus-Protokoll 0.12
 
@@ -13,8 +13,10 @@ ECU). Es liest die Wallbox über das ModBus Gateway von IP-Symcon aus.
 
 1. In der **Modulsteuerung** (Kern-Instanzen → Modules) diese URL hinzufügen:
    `https://github.com/HeikoSchroers/SymconMennekesAmtron`
-2. Eine Instanz **Mennekes AMTRON** anlegen. Symcon legt dazu ein
-   **ModBus Gateway** und einen **Client Socket** an.
+2. Eine Instanz **Mennekes AMTRON** anlegen. Die Konsole legt dazu ein
+   **ModBus Gateway** und einen **Client Socket** an. Wer die Instanz per
+   Skript anlegt (`IPS_CreateInstance`), verbindet sie selbst mit einem
+   neuen ModBus Gateway.
 3. In der Instanz eintragen:
    - Adresse der Wallbox
    - Port **502** und Unit-ID **1** (Vorgabe)
@@ -34,6 +36,15 @@ wird, überschreibt die Instanz beim nächsten Speichern.
 
 **Verbindung testen** (unten im Formular) prüft Gateway und Socket und liest
 einmal alle Werte. Darüber steht, wann zuletzt erfolgreich gelesen wurde.
+
+### Umstieg auf Version 1.2
+
+Version 1.2 baut auf `IPSModuleStrict` und den Vorlagen von IP-Symcon 9.1
+auf. Instanz, Variablen, Idents, Einheiten und Archiv bleiben, nur die
+Anzeige ändert sich (siehe „Darstellung“). Eines ist neu: IP-Symcon lässt
+fremde Skripte die Variablen der Instanz nicht mehr beschreiben
+(`SetValue` von außen scheitert). Lesen geht wie bisher, schalten über
+`RequestAction` und die Funktion unter „Schreiben“.
 
 ### Umstieg von Version 1.0
 
@@ -59,6 +70,14 @@ ein Wert abweicht.
 | Stromgrenzen | signalisierter Strom, Maximalstrom des Fahrzeugs, Mindeststrom, HEMS-Grenze, Sicherheitsstrom, Betreiber-Grenze, Kommunikations-Zeitlimit |
 | Lastmanagement | Betriebsart, verbundene Slaves, verfügbarer und zugeteilter Strom je Phase |
 | Gerät | Modellkennung, Firmware, Modbus-Protokollversion |
+
+**Darstellung:** Leistung, Spannung, Strom und die Störung nutzen die Vorlagen
+von IP-Symcon. Leistungen erscheinen dadurch ab 1000 W in kW und darunter
+ohne Nachkommastelle (die Wallbox meldet ganze Watt). Die Störung zeigt „OK“
+oder „Fehler“ und wird bei einem Fehler rot. Energiemengen (kWh) haben eine
+eigene Darstellung, weil die Vorlage in Wh rechnet. Die Icons stehen in der
+Darstellung, nicht am Objekt; wer ein anderes möchte, setzt es in der Konsole
+am Objekt.
 
 **Ladezeit selbst gemessen:** Das Geräteregister „Ladedauer" zählt in
 Wirklichkeit die Steckdauer — es läuft weiter, solange der Wagen hängt, auch

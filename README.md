@@ -7,7 +7,9 @@ ECU). Es liest die Wallbox über das ModBus Gateway von IP-Symcon aus.
 
 - IP-Symcon ab 9.1 (bis Modulversion 1.1: ab 8.0)
 - AMTRON im lokalen Netz, Modbus TCP an Port 502 eingeschaltet
-- getestet mit Modell `CC612_2S0R_CC`, Firmware 5.22.5, Modbus-Protokoll 0.12
+- getestet mit Modell `CC612_2S0R_CC`, Firmware 5.22.5, Modbus-Protokoll 0.12;
+  im Betrieb auch mit Firmware 5.33.11, Protokoll 0.14 (gelesen, nicht
+  Register für Register nachgeprüft)
 
 ## Einrichtung
 
@@ -114,6 +116,10 @@ HEMS-Stromgrenze bedienen, und diese Funktion ist freigegeben:
 - **Nur eine Verbindung** (siehe oben).
 - 32-Bit-Werte stehen mit dem hohen Wort zuerst; `0xFFFFFFFF` heißt „kein
   Messwert". Ströme stehen in Milliampere.
+- Vereinzelt steht `0xFFFFFFFE` in einem Messregister (einmal am 24.12.2026
+  in der Leistung, Firmware 5.33.11; als Vorzeichenzahl −2 W). Das Modul
+  wertet alles ab `0x7FFFFFFF` als „kein Messwert"; sonst begänne es einen
+  Ladevorgang mit 4,3 GW.
 - Register 124 („Ladepunkt verfügbar"): Laut Doku hat sich die Bedeutung mit
   Firmware 5.22 gedreht. Das geprüfte Gerät mit 5.22.5 meldet aber im
   Leerlauf und beim Laden 0 und folgt damit der alten Auslegung

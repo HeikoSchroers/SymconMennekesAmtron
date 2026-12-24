@@ -23,6 +23,7 @@ require_once __DIR__ . '/../libs/Darstellung.php';
  * 2. Es nimmt genau EINE Modbus-TCP-Verbindung an. Jede neue wirft die
  *    vorige hinaus. Neben dieser Instanz darf kein anderer Leser laufen.
  * 3. 32-Bit-Werte: hohes Wort zuerst, 0xFFFFFFFF heisst "kein Messwert".
+ *    Vereinzelt kommt auch 0xFFFFFFFE (siehe u32()).
  * 4. Stroeme stehen in Milliampere.
  */
 class MennekesAMTRON extends IPSModuleStrict
@@ -474,14 +475,23 @@ class MennekesAMTRON extends IPSModuleStrict
 
     // ===================== Umrechnungen =====================
 
-    /** 32-Bit-Wert, hohes Wort zuerst; 0xFFFFFFFF heisst "kein Messwert". */
+    /**
+     * 32-Bit-Wert, hohes Wort zuerst; 0xFFFFFFFF heisst "kein Messwert".
+     *
+     * Alles ab 0x7FFFFFFF gilt ebenfalls als "kein Messwert": Am 24.12.2026
+     * stand einmal 0xFFFFFFFE im Leistungsregister (Firmware 5.33.11; als
+     * Vorzeichenzahl waeren das -2 W). Das Modul sah darin 4,3 GW, begann
+     * einen Ladevorgang und ueberschrieb die Angaben zum letzten echten.
+     * Kein hier gelesenes Register kommt auch nur in die Naehe eines so
+     * grossen Werts (Wh, W, V, mA, s, BCD-Zeiten).
+     */
     private static function u32(array $r, int $a): ?int
     {
         if (!isset($r[$a], $r[$a + 1])) {
             return null;
         }
         $w = ($r[$a] << 16) | $r[$a + 1];
-        return $w === 0xFFFFFFFF ? null : $w;
+        return $w >= 0x7FFFFFFF ? null : $w;
     }
 
     /** Registerfolge als ASCII-Text. */
